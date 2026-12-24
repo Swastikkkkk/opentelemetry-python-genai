@@ -37,6 +37,7 @@ from opentelemetry.instrumentation.genai.langchain.utils import (
     _first_string,
     _message_name,
     _normalize_role,
+    chat_model_server_address_and_port,
     extract_token_details,
     extract_token_usage,
     is_stream_end_marker,
@@ -658,12 +659,17 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
     ) -> None:
         if not self._enabled:
             return
+        server_address, server_port = chat_model_server_address_and_port(
+            serialized
+        )
         llm_invocation = self._start_inference(
             serialized,
             run_id=run_id,
             parent_run_id=parent_run_id,
             metadata=metadata,
             kwargs=kwargs,
+            server_address=server_address,
+            server_port=server_port,
         )
 
         # ``messages`` from on_chat_model_start is ``list[list[BaseMessage]]``
@@ -717,6 +723,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         metadata: dict[str, Any] | None,
         kwargs: dict[str, Any],
         operation_name: str | None = None,
+        server_address: str | None = None,
+        server_port: int | None = None,
     ) -> InferenceInvocation:
         if "invocation_params" in kwargs:
             params = (
@@ -799,6 +807,8 @@ class OpenTelemetryLangChainCallbackHandler(BaseCallbackHandler):
         llm_invocation = self._telemetry_handler.inference(
             provider,
             request_model=request_model,
+            server_address=server_address,
+            server_port=server_port,
             operation_name=operation_name,
             context=parent_context,
             conversation_id=_conversation_id(metadata),

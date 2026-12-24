@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, TypeGuard, cast
+from urllib.parse import urlsplit
 
 from langchain_core.messages import (
     AIMessage,
@@ -86,6 +88,46 @@ def normalize_provider(metadata: dict[str, Any] | None) -> str | None:
     if not isinstance(raw, str) or not raw:
         return None
     return _PROVIDER_NAME_OVERRIDES.get(raw, raw)
+
+
+# Serialized chat model kwargs that hold the base URL the client sends to.
+_BASE_URL_KWARGS = ("openai_api_base", "anthropic_api_url")
+_CHAT_OPENAI_ID = ["langchain", "chat_models", "openai", "ChatOpenAI"]
+_OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _server_address_and_port(base_url: str) -> tuple[str | None, int | None]:
+    try:
+        parsed = urlsplit(base_url)
+        port = parsed.port
+    except ValueError:
+        return None, None
+    if port == _DEFAULT_PORTS.get(parsed.scheme):
+        port = None
+    return parsed.hostname, port
+
+
+def chat_model_server_address_and_port(
+    serialized: Mapping[str, Any],
+) -> tuple[str | None, int | None]:
+    """Return ``server.address`` and ``server.port`` for a serialized chat model."""
+    serialized_kwargs = serialized.get("kwargs")
+    if not isinstance(serialized_kwargs, Mapping):
+        return None, None
+    kwargs = cast(Mapping[str, Any], serialized_kwargs)
+    for key in _BASE_URL_KWARGS:
+        base_url = kwargs.get(key)
+        if isinstance(base_url, str):
+            return _server_address_and_port(base_url)
+
+    if serialized.get("id") == _CHAT_OPENAI_ID:
+        # ChatOpenAI only serializes ``openai_api_base`` when it is set, and
+        # otherwise leaves the OpenAI SDK to resolve the base URL.
+        return _server_address_and_port(
+            os.environ.get("OPENAI_BASE_URL", _OPENAI_DEFAULT_BASE_URL)
+        )
+    return None, None
 
 
 _ROLE_BY_CLASS: tuple[tuple[type[BaseMessage], Role], ...] = (

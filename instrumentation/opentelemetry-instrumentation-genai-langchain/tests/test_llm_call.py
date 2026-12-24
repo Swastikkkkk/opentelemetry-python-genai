@@ -8,6 +8,7 @@ from importlib.metadata import version as _pkg_version
 from typing import Optional
 
 import botocore.session
+import openai._base_client as openai_base_client
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import (
@@ -38,9 +39,15 @@ from opentelemetry.semconv._incubating.attributes import (
     event_attributes as EventAttributes,
 )
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
-from opentelemetry.semconv.attributes import error_attributes
+from opentelemetry.semconv.attributes import (
+    error_attributes,
+    server_attributes,
+)
 from opentelemetry.test_util_genai.instrumentor import instrument
 from opentelemetry.util.genai.types import TextPart
+
+# Newer openai releases vendor httpx as httpx2.
+httpx = getattr(openai_base_client, "httpx2", None) or openai_base_client.httpx
 
 
 def _openai_cassette_name(model, base: str) -> str:
@@ -891,6 +898,11 @@ def test_chat_anthropic_claude_sonnet_llm_call(
         == 1024
     )
     assert span.attributes["gen_ai.response.service_tier"] == "standard"
+    assert (
+        span.attributes[server_attributes.SERVER_ADDRESS]
+        == "api.anthropic.com"
+    )
+    assert server_attributes.SERVER_PORT not in span.attributes
 
 
 @pytest.mark.vcr()
@@ -1459,6 +1471,111 @@ def test_chat_model_uses_ls_model_name_from_metadata(
     )
 
 
+@pytest.mark.parametrize(
+    ("base_url", "env_base_url", "expected_address", "expected_port"),
+    [
+        (None, None, "api.openai.com", None),
+        ("http://localhost:8000/v1", None, "localhost", 8000),
+        (None, "https://proxy.example.com:8443/v1", "proxy.example.com", 8443),
+        (
+            "https://gateway.example.com:443/v1",
+            "https://proxy.example.com/v1",
+            "gateway.example.com",
+            None,
+        ),
+    ],
+)
+def test_chat_openai_server_address(
+    span_exporter,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+    monkeypatch,
+    base_url,
+    env_base_url,
+    expected_address,
+    expected_port,
+):
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    if env_base_url is None:
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_BASE_URL", env_base_url)
+
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Paris"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            },
+        )
+
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+    ):
+        llm = ChatOpenAI(
+            model="gpt-4o-mini",
+            http_client=httpx.Client(transport=httpx.MockTransport(handle)),
+            **({} if base_url is None else {"base_url": base_url}),
+        )
+        llm.invoke([HumanMessage(content="What is the capital of France?")])
+
+    (request,) = requests
+    assert request.url.host == expected_address
+    assert request.url.port == expected_port
+    (span,) = span_exporter.get_finished_spans()
+    assert (
+        span.attributes[server_attributes.SERVER_ADDRESS] == expected_address
+    )
+    if expected_port is None:
+        assert server_attributes.SERVER_PORT not in span.attributes
+    else:
+        assert span.attributes[server_attributes.SERVER_PORT] == expected_port
+
+
+def test_chat_model_without_known_endpoint_omits_server_address(
+    span_exporter,
+    tracer_provider,
+    meter_provider,
+    logger_provider,
+):
+    with instrument(
+        LangChainInstrumentor(),
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+    ):
+        model = FakeMessagesListChatModel(
+            responses=[AIMessage(content="Hello")]
+        )
+        model.invoke([HumanMessage(content="Hi")])
+
+    (span,) = span_exporter.get_finished_spans()
+    assert server_attributes.SERVER_ADDRESS not in span.attributes
+    assert server_attributes.SERVER_PORT not in span.attributes
+
+
 def assert_openai_completion_attributes(
     span: ReadableSpan, response: Optional, verify_content: bool = True
 ):
@@ -1691,7 +1808,11 @@ def assert_duration_metric_attributes(attributes, parent_span):
     # Older langchain-openai doesn't surface the response service tier.
     service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
     assert attributes.get("gen_ai.response.service_tier") == service_tier
-    assert len(attributes) == (4 if service_tier is None else 5)
+    assert len(attributes) == (5 if service_tier is None else 6)
+    assert (
+        attributes.get(server_attributes.SERVER_ADDRESS)
+        == parent_span.attributes[server_attributes.SERVER_ADDRESS]
+    )
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
@@ -1723,7 +1844,11 @@ def assert_duration_metric_when_error(metric, parent_span):
 
 
 def assert_duration_metric_attributes_when_error(attributes, parent_span):
-    assert len(attributes) == 4
+    assert len(attributes) == 5
+    assert (
+        attributes.get(server_attributes.SERVER_ADDRESS)
+        == parent_span.attributes[server_attributes.SERVER_ADDRESS]
+    )
     assert (
         attributes[error_attributes.ERROR_TYPE]
         == parent_span.attributes[error_attributes.ERROR_TYPE]
@@ -1757,7 +1882,11 @@ def assert_token_usage_metric(metric, parent_span):
 def assert_token_usage_metric_attributes(attributes, parent_span):
     service_tier = parent_span.attributes.get("gen_ai.response.service_tier")
     assert attributes.get("gen_ai.response.service_tier") == service_tier
-    assert len(attributes) == (4 if service_tier is None else 5)
+    assert len(attributes) == (5 if service_tier is None else 6)
+    assert (
+        attributes.get(server_attributes.SERVER_ADDRESS)
+        == parent_span.attributes[server_attributes.SERVER_ADDRESS]
+    )
     assert attributes.get(gen_ai_attributes.GEN_AI_PROVIDER_NAME) == "openai"
     assert (
         attributes.get(gen_ai_attributes.GEN_AI_OPERATION_NAME)
