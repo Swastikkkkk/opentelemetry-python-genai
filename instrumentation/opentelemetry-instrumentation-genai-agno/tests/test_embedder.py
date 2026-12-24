@@ -49,6 +49,10 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import (
     GEN_AI_RESPONSE_MODEL,
     GEN_AI_USAGE_INPUT_TOKENS,
 )
+from opentelemetry.semconv.attributes.server_attributes import (
+    SERVER_ADDRESS,
+    SERVER_PORT,
+)
 from opentelemetry.trace.status import StatusCode
 
 
@@ -184,6 +188,148 @@ def test_embedder_async_get_embedding_and_usage(
     span = spans[0]
     assert span.attributes.get(GEN_AI_USAGE_INPUT_TOKENS) == 5
     assert span.attributes.get(GEN_AI_EMBEDDINGS_DIMENSION_COUNT) == 2
+
+
+def _create_embedding_response() -> Any:
+    from openai.types import CreateEmbeddingResponse, Embedding
+
+    return CreateEmbeddingResponse(
+        data=[Embedding(embedding=[0.1, 0.2], index=0, object="embedding")],
+        model="text-embedding-3-small",
+        object="list",
+        usage={"prompt_tokens": 5, "total_tokens": 5},
+    )
+
+
+def test_embedder_server_address_from_injected_clients(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Test that injected sync/async client endpoints set server.address and server.port, overriding the embedder base_url."""
+    import openai
+
+    sync_client = openai.OpenAI(
+        api_key="fake", base_url="https://sync-injected.example.com:8443/v1"
+    )
+    async_client = openai.AsyncOpenAI(
+        api_key="fake", base_url="https://async-injected.example.com:9443/v1"
+    )
+    sync_client.embeddings.create = MagicMock(
+        return_value=_create_embedding_response()
+    )
+    async_client.embeddings.create = AsyncMock(
+        return_value=_create_embedding_response()
+    )
+    embedder = OpenAIEmbedder(
+        api_key="fake",
+        id="text-embedding-3-small",
+        base_url="https://embedder-unused.example.com:7000/v1",
+        openai_client=sync_client,
+        async_client=async_client,
+    )
+
+    embedder.get_embedding_and_usage("sync text")
+    asyncio.run(embedder.async_get_embedding_and_usage("async text"))
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    sync_span, async_span = spans
+    assert sync_span.attributes.get(SERVER_ADDRESS) == (
+        "sync-injected.example.com"
+    )
+    assert sync_span.attributes.get(SERVER_PORT) == 8443
+    assert async_span.attributes.get(SERVER_ADDRESS) == (
+        "async-injected.example.com"
+    )
+    assert async_span.attributes.get(SERVER_PORT) == 9443
+
+
+@pytest.mark.parametrize(
+    ("embedder_kwargs", "expected_address", "expected_port"),
+    [
+        (
+            {"base_url": "https://embedder.example.com:8443/v1"},
+            "embedder.example.com",
+            8443,
+        ),
+        (
+            {"base_url": "https://default-port.example.com:443/v1"},
+            "default-port.example.com",
+            None,
+        ),
+        (
+            {
+                "base_url": "https://embedder.example.com/v1",
+                "client_params": {
+                    "base_url": "https://params.example.com:9000/v1"
+                },
+            },
+            "params.example.com",
+            9000,
+        ),
+    ],
+)
+@pytest.mark.parametrize("is_async", [False, True])
+def test_embedder_server_address_from_embedder_config(
+    instrument_agno,
+    span_exporter,
+    embedder_kwargs: dict[str, Any],
+    expected_address: str,
+    expected_port: int | None,
+    is_async: bool,
+) -> None:
+    """Test that base_url and client_params set server.address and server.port when no client is injected."""
+    from unittest.mock import patch
+
+    from openai.resources.embeddings import AsyncEmbeddings, Embeddings
+
+    embedder = OpenAIEmbedder(
+        api_key="fake", id="text-embedding-3-small", **embedder_kwargs
+    )
+    if is_async:
+        with patch.object(
+            AsyncEmbeddings,
+            "create",
+            AsyncMock(return_value=_create_embedding_response()),
+        ):
+            asyncio.run(embedder.async_get_embedding("async text"))
+    else:
+        with patch.object(
+            Embeddings,
+            "create",
+            MagicMock(return_value=_create_embedding_response()),
+        ):
+            embedder.get_embedding("sync text")
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    attrs = spans[0].attributes
+    assert attrs.get(SERVER_ADDRESS) == expected_address
+    if expected_port is None:
+        assert SERVER_PORT not in attrs
+    else:
+        assert attrs.get(SERVER_PORT) == expected_port
+
+
+def test_embedder_without_endpoint_omits_server_address(
+    instrument_agno,
+    span_exporter,
+) -> None:
+    """Test that server.address and server.port stay unset when no endpoint is known."""
+    mock_client = MagicMock()
+    mock_client.embeddings.create.return_value = _create_mock_response(
+        [0.1, 0.2]
+    )
+    OpenAIEmbedder(
+        api_key="fake",
+        id="text-embedding-3-small",
+        openai_client=mock_client,
+    ).get_embedding("text")
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert SERVER_ADDRESS not in spans[0].attributes
+    assert SERVER_PORT not in spans[0].attributes
 
 
 def test_embedder_nested_call_suppression_sync(
